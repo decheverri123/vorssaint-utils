@@ -10,6 +10,7 @@
 // re-export it whenever the Icon Composer project changes. The build cannot read
 // .icon bundles directly: actool exists only inside full Xcode 26, and the
 // supported local floor is Command Line Tools alone.
+// Usage: swift MakeIcon.swift <output_dir> [--dev]
 import AppKit
 
 // Current macOS misreads PNG payloads in the legacy small chunks. It downsamples
@@ -22,8 +23,10 @@ let iconSizes: [(name: String, px: Int, icnsType: String?)] = [
     ("icon_512x512", 512, "ic09"), ("icon_512x512@2x", 1024, "ic10"),
 ]
 
-let outDir = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "AppIcon.iconset"
-let scriptDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+let args = CommandLine.arguments
+let outDir = args.count > 1 ? args[1] : "AppIcon.iconset"
+let isDev = args.contains("--dev")
+let scriptDir = URL(fileURLWithPath: args[0]).deletingLastPathComponent()
 let projectDir = scriptDir.deletingLastPathComponent()
 let logoPath = projectDir.appendingPathComponent("Resources/Brand/logo.png").path
 
@@ -86,7 +89,7 @@ func drawMark(into target: CGRect) {
 
 // MARK: - App icon
 
-func renderAppIcon(px: Int) -> Data? {
+func renderAppIcon(px: Int, isDev: Bool) -> Data? {
     let size = CGFloat(px)
     guard let rep = bitmapCanvas(px, px), let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
     rep.size = NSSize(width: size, height: size)
@@ -95,19 +98,101 @@ func renderAppIcon(px: Int) -> Data? {
     // drawing; without this the draws land nowhere and the PNGs come out empty.
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = ctx
-    // The exported Default rendition is the finished icon design: background,
-    // layering and system-grid margins are baked in, so it maps onto the canvas
-    // 1:1 instead of being re-framed like the old mark-on-squircle composite.
-    // Source rect = the ENTIRE master, in the MASTER's coordinate space
-    // (appIconMaster.size), never the target's — a size-sized source rect would
-    // crop the bottom-left corner of the 1024x1024 master instead of scaling.
-    // (This SDK's draw(in:from:...) types from: as non-optional NSRect, so
-    // full-source must be spelled out rather than passed as nil.)
+    
+    // Draw the base app icon
     appIconMaster.draw(in: NSRect(x: 0, y: 0, width: size, height: size),
                        from: NSRect(origin: .zero, size: appIconMaster.size),
                        operation: .sourceOver, fraction: 1,
                        respectFlipped: false,
                        hints: [.interpolation: NSImageInterpolation.high.rawValue])
+    
+    // For dev builds, add a red tint and a simple "DEV" badge
+    if isDev {
+        // Apply a red tint by drawing a semi-transparent red overlay
+        let redOverlay = NSColor(red: 1.0, green: 0.2, blue: 0.2, alpha: 0.3)
+        let path = NSBezierPath(rect: NSRect(x: 0, y: 0, width: size, height: size))
+        redOverlay.setFill()
+        path.fill()
+        
+        // Draw a LARGE, prominent red badge with "DEV" text in top-right ON TOP of red overlay
+        // Badge size should be proportional to icon size (about 1/3 of the icon)
+        let badgeSize = min(max(12, size / 3), size - 8)
+        let padding = max(4, size / 16)
+        let badgeRect = NSRect(
+            x: size - badgeSize - padding,
+            y: size - badgeSize - padding,
+            width: badgeSize,
+            height: badgeSize
+        )
+        
+        print("DEBUG: Drawing DEV badge at: \(badgeRect), size: \(size)")
+        
+        // Use sourceOver compositing for badge to ensure it's on top of red overlay
+        NSGraphicsContext.current?.compositingOperation = .sourceOver
+        
+        // Draw red badge background by directly manipulating pixels
+        let badgeRed = NSColor(red: 0.9, green: 0.1, blue: 0.1, alpha: 1.0)
+        let badgeWhite = NSColor.white
+        let badgeBlack = NSColor.black
+        
+        // Fill badge background with red
+        for y in Int(badgeRect.minY)..<Int(badgeRect.maxY) {
+            for x in Int(badgeRect.minX)..<Int(badgeRect.maxX) {
+                // Check if point is inside rounded rect
+                let dx = CGFloat(x) - badgeRect.midX
+                let dy = CGFloat(y) - badgeRect.midY
+                let rx = badgeSize / 2
+                let ry = badgeSize / 2
+                let cornerRadius = max(2, badgeSize / 8)
+                // Simple check: if near corners, check if inside rounded corner
+                let inCorner = (abs(dx) > rx - cornerRadius && abs(dy) > ry - cornerRadius)
+                if !inCorner || (dx*dx)/(rx*rx) + (dy*dy)/(ry*ry) <= 1 {
+                    rep.setColor(badgeRed, atX: x, y: y)
+                }
+            }
+        }
+        
+        // Draw "DEV" text in white on the badge using direct pixel manipulation
+        let badgeText = "DEV" as NSString
+        let fontSize = max(8, badgeSize / 2)
+        let font = NSFont.boldSystemFont(ofSize: fontSize)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.white,
+            .strokeColor: NSColor.black,
+            .strokeWidth: -1.5
+        ]
+        let textSize = badgeText.size(withAttributes: attributes)
+        let textRect = NSRect(
+            x: badgeRect.midX - textSize.width / 2,
+            y: badgeRect.midY - textSize.height / 2,
+            width: textSize.width,
+            height: textSize.height
+        )
+        
+        // Draw text by rendering to a temporary image and copying pixels
+        let textImage = NSImage(size: NSSize(width: textSize.width, height: textSize.height))
+        textImage.lockFocus()
+        badgeText.draw(in: NSRect(origin: .zero, size: textSize), withAttributes: attributes)
+        textImage.unlockFocus()
+        
+        if let textRep = textImage.tiffRepresentation,
+           let textBitmap = NSBitmapImageRep(data: textRep) {
+            for y in 0..<textBitmap.pixelsHigh {
+                for x in 0..<textBitmap.pixelsWide {
+                    let color = textBitmap.colorAt(x: x, y: y)
+                    if let c = color, c.alphaComponent > 0.1 {
+                        let destX = Int(textRect.minX) + x
+                        let destY = Int(textRect.minY) + y
+                        if destX >= 0 && destX < px && destY >= 0 && destY < px {
+                            rep.setColor(c, atX: destX, y: destY)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])
 }
@@ -127,7 +212,7 @@ let menuBarGlyphDrop: CGFloat = 1
 // Sources/Vorssaint/App/StatusItemController.swift; `--selftest` enforces it.
 let menuBarCanvas = (width: 26, height: 20)
 
-func renderMenuBarIcon(scale: Int) -> Data? {
+func renderMenuBarIcon(scale: Int, isDev: Bool) -> Data? {
     let width = menuBarCanvas.width * scale, height = menuBarCanvas.height * scale
     guard let rep = bitmapCanvas(width, height), let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
     rep.size = NSSize(width: menuBarCanvas.width, height: menuBarCanvas.height)
@@ -140,6 +225,18 @@ func renderMenuBarIcon(scale: Int) -> Data? {
     let ink = menuBarGlyphHeight * CGFloat(scale)
     let y = (CGFloat(height) - ink) / 2 - menuBarGlyphDrop * CGFloat(scale)
     drawMark(into: CGRect(x: 0, y: y, width: CGFloat(width), height: ink))
+    
+    // For dev builds, add a small red indicator dot in top-right
+    if isDev {
+        let dotSize = max(3, scale * 2)
+        // Top-right in BOTTOM-UP coordinates
+        let dotRect = NSRect(x: CGFloat(width) - CGFloat(dotSize) - 2, y: CGFloat(height) - CGFloat(dotSize) - 2, width: CGFloat(dotSize), height: CGFloat(dotSize))
+        let redColor = NSColor(red: 1.0, green: 0.2, blue: 0.2, alpha: 1.0)
+        let dotPath = NSBezierPath(ovalIn: dotRect)
+        redColor.setFill()
+        dotPath.fill()
+    }
+    
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])
 }
@@ -172,7 +269,7 @@ func writeICNS(entries: [(type: String, data: Data)], to url: URL) throws {
 try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 var icnsEntries: [(type: String, data: Data)] = []
 for (name, px, icnsType) in iconSizes {
-    guard let data = renderAppIcon(px: px) else {
+    guard let data = renderAppIcon(px: px, isDev: isDev) else {
         print("failed to render \(name)")
         exit(1)
     }
@@ -184,7 +281,7 @@ for (name, px, icnsType) in iconSizes {
 try writeICNS(entries: icnsEntries, to: URL(fileURLWithPath: "\(outDir)/../AppIcon.icns"))
 
 for scale in [1, 2] {
-    guard let data = renderMenuBarIcon(scale: scale) else {
+    guard let data = renderMenuBarIcon(scale: scale, isDev: isDev) else {
         print("failed to render menu bar icon @\(scale)x")
         exit(1)
     }
@@ -205,4 +302,4 @@ if let rep = bitmapCanvas(markWidth, markHeight), let ctx = NSGraphicsContext(bi
         try data.write(to: URL(fileURLWithPath: "\(outDir)/../BrandMark.png"))
     }
 }
-print("iconset written to \(outDir)")
+print("iconset written to \(outDir)\(isDev ? " (dev)" : "")")
